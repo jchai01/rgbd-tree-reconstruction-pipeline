@@ -35,9 +35,11 @@ def parse_args():
                    help="Path to COLMAP sparse/0 (from stage 2)")
     p.add_argument("dataset_dir", help="Path to the stage-1 dataset dir "
                    "(contains depth/ and intrinsics.json)")
-    p.add_argument("--max-depth-m", type=float, default=8.0,
-                   help="Ignore depth readings beyond this range (sensor noise increases "
-                        "a lot near max range)")
+    p.add_argument("--max-depth-m", type=float, default=2.5,
+                   help="Ignore depth readings beyond this range for SCALE COMPUTATION "
+                        "specifically (tighter than typical capture/fusion range, since "
+                        "stereo depth noise grows sharply with distance -- want only the "
+                        "sensor's most accurate zone informing the scale factor)")
     p.add_argument("--min-depth-m", type=float, default=0.2,
                    help="Ignore depth readings closer than this (near-range noise/invalid zeros)")
     p.add_argument("--pose-mad-multiplier", type=float, default=6,
@@ -45,6 +47,20 @@ def parse_args():
                         "absolute deviations from the median camera position -- catches "
                         "badly-registered images (weak overlap -> wrong pose) before they "
                         "contaminate the fused point cloud.")
+    p.add_argument("--depth-consistency-patch", type=int, default=5,
+                   help="Patch size (pixels) for local depth consistency check -- rejects "
+                        "points near depth edges/mixed-pixel artifacts")
+    p.add_argument("--depth-consistency-thresh", type=float, default=0.02,
+                   help="Max allowed local relative std (std/mean) in the depth patch. "
+                        "Lower = stricter (rejects more edge-adjacent points).")
+    p.add_argument("--scale-frame-min", type=int, default=None,
+                   help="Only use frames with index >= this value (from frame_NNNNN.png) "
+                        "when computing the scale factor. Restricting to a spatially/"
+                        "temporally local segment (e.g. just the chest-height loop, before "
+                        "tilt/radius transitions) reduces exposure to along-trajectory scale "
+                        "drift, a known limitation of monocular SfM over long/complex paths.")
+    p.add_argument("--scale-frame-max", type=int, default=None,
+                   help="Only use frames with index <= this value when computing scale.")
     return p.parse_args()
 
 
@@ -94,7 +110,22 @@ def main():
     reconstruction = pycolmap.Reconstruction(args.sparse_model_dir)
 
     ratios = []
+    n_skipped_range = 0
+    n_skipped_consistency = 0
     for image_id, image in reconstruction.images.items():
+        if args.scale_frame_min is not None or args.scale_frame_max is not None:
+            try:
+                frame_idx = int(Path(image.name).stem.split("_")[-1])
+            except ValueError:
+                frame_idx = None
+            if frame_idx is not None:
+                if args.scale_frame_min is not None and frame_idx < args.scale_frame_min:
+                    n_skipped_range += 1
+                    continue
+                if args.scale_frame_max is not None and frame_idx > args.scale_frame_max:
+                    n_skipped_range += 1
+                    continue
+
         depth_path = depth_dir / (Path(image.name).stem + ".png")
         if not depth_path.exists():
             continue
@@ -124,6 +155,20 @@ def main():
             if sensor_depth < args.min_depth_m or sensor_depth > args.max_depth_m:
                 continue  # invalid/zero/out-of-range reading
 
+            # Local neighborhood consistency check: reject points near depth
+            # discontinuities (object edges) where stereo depth commonly produces
+            # mixed-pixel artifacts -- blending foreground/background depth into
+            # something in between, which is neither value and corrupts the ratio.
+            half = args.depth_consistency_patch // 2
+            patch = depth_m[max(0, v-half):v+half+1, max(0, u-half):u+half+1]
+            valid_patch = patch[patch > 0]
+            if len(valid_patch) < 3:
+                continue  # too sparse a neighborhood to judge consistency
+            local_std_ratio = valid_patch.std() / valid_patch.mean()
+            if local_std_ratio > args.depth_consistency_thresh:
+                n_skipped_consistency += 1
+                continue  # likely an edge/mixed-pixel artifact, skip
+
             ratios.append(sensor_depth / colmap_depth)
 
     if len(ratios) < 20:
@@ -136,6 +181,12 @@ def main():
     scale = float(np.median(ratios))
     mad = float(np.median(np.abs(ratios - scale)))  # robust spread estimate
 
+    if n_skipped_range > 0:
+        print(f"Frame range filter: excluded {n_skipped_range} frames outside "
+              f"[{args.scale_frame_min}, {args.scale_frame_max}] from scale computation.")
+    if n_skipped_consistency > 0:
+        print(f"Depth consistency filter: rejected {n_skipped_consistency} points near "
+              f"likely edge/mixed-pixel artifacts.")
     print(
         f"Recovered scale factor: {scale:.4f}  (from {len(ratios)} point observations)")
     print(f"Median absolute deviation: {mad:.4f} "

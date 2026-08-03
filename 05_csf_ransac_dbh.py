@@ -36,6 +36,15 @@ def parse_args():
     p.add_argument("cloud_path", help="Path to fused_cloud.ply (from stage 4)")
     p.add_argument("--tree-id", required=True)
     p.add_argument("--breast-height-m", type=float, default=1.3)
+    p.add_argument("--use-pca-axis", action="store_true", default=False,
+                   help="Estimate trunk axis via local PCA instead of trusting global Z "
+                        "(gravity-aligned) -- use this only if the tree genuinely leans. "
+                        "Default (off) trusts the alignment from 04b_align_gravity.py, "
+                        "which avoids axis skew from branches/asymmetric material caught "
+                        "in the auto-cropped trunk cluster.")
+    p.add_argument("--pca-band-halfwidth-m", type=float, default=1.0,
+                   help="If --use-pca-axis is set, restrict PCA to points within this "
+                        "many meters of breast height, not the whole trunk cluster.")
     p.add_argument("--save-diagnostics", action="store_true", default=True,
                    help="Save cluster_labels.ply (colored DBSCAN clusters) and "
                         "circle_fit.png (RANSAC inliers/outliers + fitted circle) to "
@@ -91,6 +100,12 @@ def parse_args():
                    help="Downsample before DBSCAN clustering to this voxel size (meters), "
                         "as a safety net against huge point counts even after cropping. "
                         "1cm is plenty of resolution for circle fitting.")
+    p.add_argument("--dbscan-eps", type=float, default=0.05,
+                   help="DBSCAN connectivity distance (meters). If the trunk is getting "
+                        "fragmented into disconnected clusters (check cluster_labels.ply), "
+                        "increase this (e.g. 0.08-0.15) to bridge small gaps.")
+    p.add_argument("--dbscan-min-points", type=int, default=50,
+                   help="DBSCAN minimum points per cluster")
     p.add_argument("--outlier-mad-multiplier", type=float, default=10,
                    help="Strip points beyond this many median-absolute-deviations from the "
                         "cloud's median position, before CSF runs. Lower this (e.g. 5-6) if "
@@ -150,11 +165,22 @@ def remove_gross_outliers(points, mad_multiplier=10):
     bad camera pose or invalid depth value slipping through earlier filtering.
     Uses median + median absolute deviation (robust to the outliers themselves,
     unlike mean+std) rather than a fixed distance, since capture scale varies.
+
+    Only checks horizontal (X, Y) distance, NOT vertical (Z). A tree capture
+    has large, entirely expected vertical extent (ground to canopy) -- if Z
+    were included, the ground plane's tight clustering near Z=0 dominates the
+    median/MAD, making real trunk points near breast height look like extreme
+    outliers purely for being tall, and get wrongly stripped before CSF ever
+    sees them (this was a real bug: 38% of points removed on a ground-heavy
+    capture, cutting the trunk cluster off well below breast height).
+    Bad-pose-driven stray points are reliably identifiable by being far away
+    sideways, not by being tall.
     """
-    median = np.median(points, axis=0)
-    mad = np.median(np.abs(points - median), axis=0)
+    horizontal = points[:, :2]
+    median = np.median(horizontal, axis=0)
+    mad = np.median(np.abs(horizontal - median), axis=0)
     mad = np.maximum(mad, 0.01)  # avoid zero-division if one axis is very flat
-    dist_in_mads = np.abs(points - median) / mad
+    dist_in_mads = np.abs(horizontal - median) / mad
     keep_mask = np.all(dist_in_mads < mad_multiplier, axis=1)
     return points[keep_mask], keep_mask
 
@@ -498,9 +524,17 @@ def main():
                            "CloudCompare and reading off the trunk's approximate x,y.")
 
     trunk_pts, all_cluster_pts, cluster_labels, trunk_label = isolate_trunk_cluster(
-        cropped_nonground, center_xy, voxel_size=args.cluster_voxel_size
+        cropped_nonground, center_xy, eps=args.dbscan_eps, min_points=args.dbscan_min_points,
+        voxel_size=args.cluster_voxel_size
     )
     print(f"Trunk cluster: {len(trunk_pts)} points")
+    cluster_height_span = trunk_pts[:, 2].max() - trunk_pts[:, 2].min()
+    if cluster_height_span < 1.0:
+        print(f"WARNING: selected cluster only spans {cluster_height_span:.2f}m vertically -- "
+              f"suspiciously short for a tree trunk (likely a stump/root-flare fragment from "
+              f"DBSCAN fragmentation, not the full trunk). Check cluster_labels.ply for other "
+              f"nearby clusters that might be the real trunk shaft, and consider increasing "
+              f"--dbscan-eps to bridge the gap causing the fragmentation.")
 
     if args.save_diagnostics:
         diag_dir = Path(args.cloud_path).parent / f"diagnostics_{args.tree_id}"
@@ -535,16 +569,41 @@ def main():
         ground_z = ground_z_local
     print(f"Using ground height: {ground_z:.3f} m")
 
-    # PCA for trunk axis
-    centered = trunk_pts - trunk_pts.mean(axis=0)
-    cov = np.cov(centered.T)
-    eigvals, eigvecs = np.linalg.eigh(cov)
-    axis = eigvecs[:, np.argmax(eigvals)]  # principal axis = trunk direction
-    if axis[2] < 0:
-        axis = -axis  # keep pointing "up"
-
-    # Extract breast-height slice
+    # Extract breast-height slice (compute target_z first, needed below for
+    # optional local-band axis estimation)
     target_z = ground_z + args.breast_height_m
+
+    if args.use_pca_axis:
+        # Restrict PCA to a local band near breast height, NOT the whole
+        # trunk_pts cluster (which can include branches/asymmetric material
+        # from the auto-crop) -- PCA over the full cluster gets skewed by
+        # that asymmetry, tilting the axis away from the true stem direction
+        # and causing the breast-height circle to project as a foreshortened
+        # ellipse (undersized RANSAC fit). This mirrors the fix already
+        # applied in 05b_dbh_from_manual_crop.py.
+        band_mask = np.abs(trunk_pts[:, 2] -
+                           target_z) < args.pca_band_halfwidth_m
+        pca_pts = trunk_pts[band_mask]
+        if len(pca_pts) < 100:
+            print(
+                "WARNING: too few points in local PCA band, falling back to global Z axis.")
+            axis = np.array([0.0, 0.0, 1.0])
+        else:
+            centered = pca_pts - pca_pts.mean(axis=0)
+            cov = np.cov(centered.T)
+            eigvals, eigvecs = np.linalg.eigh(cov)
+            axis = eigvecs[:, np.argmax(eigvals)]
+            if axis[2] < 0:
+                axis = -axis
+            tilt_deg = np.degrees(np.arccos(np.clip(axis[2], -1, 1)))
+            print(f"Local PCA axis tilt from vertical: {tilt_deg:.1f} degrees")
+    else:
+        # Trust the gravity alignment already done (04b_align_gravity.py) --
+        # for a normal upright tree this is more robust than PCA, which is
+        # vulnerable to being skewed by branches/asymmetric material caught
+        # in the auto-cropped trunk cluster.
+        axis = np.array([0.0, 0.0, 1.0])
+
     slice_mask = np.abs(trunk_pts[:, 2] - target_z) < args.slice_halfwidth_m
     slice_pts = trunk_pts[slice_mask]
     print(f"Breast-height slice ({target_z:.3f} m +/- {args.slice_halfwidth_m} m): "
