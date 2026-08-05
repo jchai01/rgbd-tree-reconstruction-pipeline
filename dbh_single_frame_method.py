@@ -33,10 +33,8 @@ import numpy as np
 
 
 def parse_args():
-    p = argparse.ArgumentParser(
-        description="Per-frame DBH via similar triangles")
-    p.add_argument(
-        "dataset_dir", help="Stage-1 dataset dir (rgb/, depth/, intrinsics.json)")
+    p = argparse.ArgumentParser(description="Per-frame DBH via similar triangles")
+    p.add_argument("dataset_dir", help="Stage-1 dataset dir (rgb/, depth/, intrinsics.json)")
     p.add_argument("--tree-id", required=True)
     p.add_argument("--output-csv", default=None)
     p.add_argument("--row-frac", type=float, default=0.5,
@@ -64,6 +62,17 @@ def parse_args():
     p.add_argument("--max-depth-m", type=float, default=4.0)
     p.add_argument("--min-width-px", type=int, default=15,
                    help="Reject segments narrower than this (likely noise, not trunk)")
+    p.add_argument("--min-dominance-ratio", type=float, default=0.6,
+                   help="Reject a row if the largest contiguous trunk-depth run doesn't "
+                        "account for at least this fraction of all near-depth pixels in "
+                        "that row -- catches fragmented/speckled depth dropout (common "
+                        "with solid-state LiDAR under partial sunlight), where the "
+                        "largest single run can be a small sliver, not the true trunk "
+                        "width. Lower this if too many valid rows are being rejected.")
+    p.add_argument("--max-fragments", type=int, default=4,
+                   help="Reject a row if the near-depth pixels split into more than "
+                        "this many separate contiguous runs -- another fragmentation "
+                        "signal alongside --min-dominance-ratio")
     p.add_argument("--min-dbh-m", type=float, default=0.03)
     p.add_argument("--max-dbh-m", type=float, default=2.0)
     p.add_argument("--save-per-frame-csv", default=None,
@@ -84,8 +93,22 @@ def parse_args():
     return p.parse_args()
 
 
-def find_trunk_segment(depth_row, depth_window_m, min_depth_m, max_depth_m, min_width_px):
-    """Find the widest contiguous run of pixels near the row's nearest valid depth."""
+def find_trunk_segment(depth_row, depth_window_m, min_depth_m, max_depth_m, min_width_px,
+                        min_dominance_ratio=0.6, max_fragments=4):
+    """
+    Find the widest contiguous run of pixels near the row's nearest valid depth.
+
+    Also checks for FRAGMENTATION: solid-state LiDAR under partial sunlight
+    interference can drop depth validity in a scattered, speckled pattern
+    rather than one clean gap -- chopping a genuinely wide trunk surface into
+    many small disconnected fragments. Blindly taking "the largest contiguous
+    run" in that case can return a small sliver between dropout speckles, not
+    the true trunk width (systematically too narrow). Reject the row if:
+      - there are too many separate near-depth runs (max_fragments), or
+      - the largest run doesn't dominate the total near-depth pixel count
+        (min_dominance_ratio) -- i.e. the "trunk" reading is scattered
+        across many similar-sized fragments rather than one real surface.
+    """
     valid = (depth_row > min_depth_m) & (depth_row < max_depth_m)
     if valid.sum() < min_width_px:
         return None
@@ -106,10 +129,17 @@ def find_trunk_segment(depth_row, depth_window_m, min_depth_m, max_depth_m, min_
     best = np.argmax(run_lengths)
     if run_lengths[best] < min_width_px:
         return None
+
+    # Fragmentation check
+    n_fragments = len(run_lengths)
+    dominance_ratio = run_lengths[best] / run_lengths.sum()
+    if n_fragments > max_fragments or dominance_ratio < min_dominance_ratio:
+        return None  # too fragmented to trust -- likely scattered depth dropout,
+                      # not a real gap-free trunk surface reading
+
     u_left, u_right = starts[best], ends[best] - 1
     seg_depth = depth_row[u_left:u_right + 1]
-    seg_depth = seg_depth[(seg_depth > min_depth_m) &
-                          (seg_depth < max_depth_m)]
+    seg_depth = seg_depth[(seg_depth > min_depth_m) & (seg_depth < max_depth_m)]
     if len(seg_depth) == 0:
         return None
     return u_left, u_right, float(np.median(seg_depth))
@@ -130,7 +160,9 @@ def estimate_dbh_for_frame(depth_m, fx, row_fracs, args):
         row_idx = int(row_frac * h)
         depth_row = depth_m[row_idx, :]
         result = find_trunk_segment(depth_row, args.depth_window_m,
-                                    args.min_depth_m, args.max_depth_m, args.min_width_px)
+                                     args.min_depth_m, args.max_depth_m, args.min_width_px,
+                                     min_dominance_ratio=args.min_dominance_ratio,
+                                     max_fragments=args.max_fragments)
         if result is None:
             continue
         u_left, u_right, seg_depth = result
@@ -164,7 +196,7 @@ def main():
         # max is the default, not an opt-in.
         half_band = args.default_band_halfwidth
         row_fracs = np.linspace(args.row_frac - half_band, args.row_frac + half_band,
-                                args.n_rows_scanned)
+                                 args.n_rows_scanned)
 
     depth_files = sorted(depth_dir.glob("frame_*.png"))
     if args.frame_min is not None or args.frame_max is not None:
@@ -194,12 +226,11 @@ def main():
         if dbh is not None:
             per_frame_results.append((depth_path.stem, dbh))
 
-    print(
-        f"Got valid estimates from {len(per_frame_results)}/{len(depth_files)} frames.")
+    print(f"Got valid estimates from {len(per_frame_results)}/{len(depth_files)} frames.")
     if len(per_frame_results) < 5:
         raise RuntimeError("Too few valid per-frame estimates -- check row-frac framing, "
-                           "or that the trunk is actually the nearest object in most "
-                           "frames (occlusion by something closer will break this).")
+                            "or that the trunk is actually the nearest object in most "
+                            "frames (occlusion by something closer will break this).")
 
     dbh_values = np.array([v for _, v in per_frame_results])
     frame_names = [n for n, _ in per_frame_results]
@@ -221,12 +252,10 @@ def main():
                   f"(beyond {args.outlier_mad_multiplier}x robust-MAD from median):")
             for name, val, outlier in zip(frame_names, dbh_values, is_outlier):
                 if outlier:
-                    print(
-                        f"  {name}: {val*100:.2f} cm  (raw median: {raw_median*100:.2f} cm)")
+                    print(f"  {name}: {val*100:.2f} cm  (raw median: {raw_median*100:.2f} cm)")
 
         dbh_values_clean = dbh_values[~is_outlier]
-        frame_names_clean = [n for n, o in zip(
-            frame_names, is_outlier) if not o]
+        frame_names_clean = [n for n, o in zip(frame_names, is_outlier) if not o]
     else:
         dbh_values_clean = dbh_values
         frame_names_clean = frame_names
@@ -258,8 +287,7 @@ def main():
             outlier_set = set(frame_names) - set(frame_names_clean)
             for name, val in per_frame_results:
                 writer.writerow([name, val, name in outlier_set])
-        print(
-            f"Saved per-frame estimates (with outlier flag): {args.save_per_frame_csv}")
+        print(f"Saved per-frame estimates (with outlier flag): {args.save_per_frame_csv}")
 
     if args.output_csv:
         csv_path = Path(args.output_csv)
@@ -268,9 +296,9 @@ def main():
             writer = csv.writer(f)
             if write_header:
                 writer.writerow(["tree_id", "dataset_dir", "dbh_cm", "mad_cm",
-                                 "n_frames", "method"])
+                                  "n_frames", "method"])
             writer.writerow([args.tree_id, str(dataset_dir), round(median_dbh*100, 2),
-                             round(mad*100, 2), len(dbh_values_clean), "single_frame_triangles"])
+                              round(mad*100, 2), len(dbh_values_clean), "single_frame_triangles"])
         print(f"Appended to {csv_path}")
 
 
