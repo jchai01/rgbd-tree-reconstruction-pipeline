@@ -26,10 +26,12 @@ uv run --python .venv-l515/bin/python record_l515.py --tree-id T0X --notes "..."
 ## 3D Reconstruction Pipeline
 
 ```bash
-./run_pipeline.sh captures/T0X_d455f_20260731.db3 T0X
-./run_pipeline.sh captures/T0X_d455f.db3 T07 --start-stage 4
-sbatch run_pipeline.sh captures/T0X_d455f.db3 T0X
+# sh script example
+./run_pipeline.sh captures/T0X_d455f_20260731.db3 T0X --sensor l515
+./run_pipeline.sh captures/T0X_d455f.db3 T07 --sensor d455f --start-stage 4
+sbatch run_pipeline.sh captures/T0X_d455f.db3 T0X --sensor l515
 sbatch run_pipeline.sh captures/T0X_d455f.db3 T0X --conda-env tree-pipeline --start-stage 1 --sdf-trunc 0.022 --tsdf-voxel-size 0.005 --results-csv results.csv
+sbatch run_pipeline.sh captures/T07_l515.bag T07 --sensor l515 --conda-env tree-pipeline --results-csv results.csv
 
 # stages
 python 01_extract_frames.py captures/T0X_d455f.db3 --output-dir dataset/T0X_d455f --interval 0.5
@@ -54,6 +56,30 @@ python make_contact_sheet.py dataset/T0X_d455f/rgb --every 2 --cols 8 # overview
 python check_scale_drift.py dataset/T0X_d455f/sparse/0 dataset/T0X_d455f --window-size 15
 ```
 
+## Bypass dense fusing (for bad pointclouds with L515):
+
+```bash
+# after stage 3
+python 04b_align_gravity.py dataset/T01_l515/scaled_points3D.ply
+python 05_csf_ransac_dbh.py dataset/T01_l515/scaled_points3D_aligned.ply --tree-id T01_l515_sparse --output-csv results.csv
+
+python 05_csf_ransac_dbh.py dataset/T01_l515/scaled_points3D_aligned.ply \
+    --tree-id T01_l515_sparse \
+    --dbscan-min-points 10 \
+    --slice-halfwidth-m 0.1 \
+    --output-csv results.csv
+
+
+# Run normal flow first (D455f, or shade-captured L515):
+./run_pipeline.sh captures/T08_l515.bag T08 --sensor l515
+
+# Sunlight-degraded L515 (skip TSDF fusion, use sparse SfM instead):
+./run_pipeline.sh captures/T08_l515.bag T08 --sensor l515 --use-sparse-cloud
+
+# Sunlight-degraded L515 (skip TSDF fusion, use sparse SfM instead):
+./run_pipeline.sh captures/T08_l515.bag T08 --sensor l515 --start-stage 4b --use-sparse-cloud
+```
+
 ## Single frame method
 
 ```bash
@@ -66,8 +92,12 @@ python dbh_single_frame_method.py dataset/T0X_d455f --tree-id T0X --frame-min 0 
 
 ## Recording protocol
 
-Start at chest height, standard radius (~1.5-2m) — walk one full loop around the trunk, camera roughly level.
+Start at chest height, standard radius (~1.5-2m) — walk one full loop around the trunk, camera roughly level. This step is enough if you are using a D455F sensor and intend to use the single frame method for processing.
+
 Without stopping, gently tilt upward for a partial loop or two - smooth, gradual tilt change as you continue walking, not an abrupt jump.
+
 Smoothly tilt back down through level and continue downward toward the base — same continuous motion, just changing angle over a few seconds while still walking.
-Widen your radius gradually while keeping the downward tilt, transitioning into the larger-radius ground-context loop — again, gradual change in distance rather than stopping and repositioning.
+
+Widen your radius gradually while keeping the downward tilt, transitioning into the larger-radius ground-context loop again.
+
 Finish with the wide-radius ground pass, circling once more at that larger radius with the camera aimed down at the base/surrounding terrain.
