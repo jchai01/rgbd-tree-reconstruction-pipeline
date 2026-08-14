@@ -1,7 +1,7 @@
 ## Dependencies
 
 ```bash
-uv pip install pyrealsense2 pycolmap open3d opencv-python cloth-simulation-filter
+uv pip install depthai pyrealsense2 pycolmap open3d opencv-python cloth-simulation-filter
 ```
 
 ## Setting up L515
@@ -21,18 +21,46 @@ python record_d455f.py --tree-id T0X --notes "shaded, oak, morning"
 
 # run L515 with the correct venv
 uv run --python .venv-l515/bin/python record_l515.py --tree-id T0X --notes "..."
+
+# Oak-D records straight to image/depth sequence, no frame extraction needed
+python record_oakd.py --tree-id T01 --output-dir dataset/T01_oakd --notes "..."
+
+# Attempting to resolve the lag
+python record_oakd.py --minimal-preview --preview-scale 1.0 --output-dir dataset/T01_oakd --tree-id T01
+
+# remove blurry frame, if required
+python prune_blurry_frames.py dataset/T01_oakd --reject-percentile 20
 ```
 
 ## 3D Reconstruction Pipeline
 
+#### Running full pipeline
+
+run_pipeline.sh --manual-crop --use-sparse-cloud computes VARIANT="manual_sparse", and writes to results_manual_sparse.csv.
+Four possible variants total: automated, manual, automated_sparse, manual_sparse.
+
 ```bash
-# sh script example
 ./run_pipeline.sh captures/T0X_d455f_20260731.db3 T0X --sensor l515
 ./run_pipeline.sh captures/T0X_d455f.db3 T07 --sensor d455f --start-stage 4
 sbatch run_pipeline.sh captures/T0X_d455f.db3 T0X --sensor l515
 sbatch run_pipeline.sh captures/T0X_d455f.db3 T0X --conda-env tree-pipeline --start-stage 1 --sdf-trunc 0.022 --tsdf-voxel-size 0.005 --results-csv results.csv
 sbatch run_pipeline.sh captures/T07_l515.bag T07 --sensor l515 --conda-env tree-pipeline --results-csv results.csv
 
+# Oak-D
+# starts pipeline from stage 2, no extraction required
+# - placeholder for the capture-file argument is required only because it's a positional parameter in bash, unused for OAK-D, since there's no raw file to extract from.
+./run_pipeline.sh - T07 --sensor oakd
+
+# writes to results_automated.csv
+./run_pipeline.sh captures/T08_d455f.db3 T08 --sensor d455f
+
+# writes to results_manual.csv (if that tree needed the fallback)
+./run_pipeline.sh - T08 --sensor d455f --manual-crop --start-stage 4b
+```
+
+#### Stages
+
+```bash
 # stages
 python 01_extract_frames.py captures/T0X_d455f.db3 --output-dir dataset/T0X_d455f --interval 0.5
 
@@ -54,6 +82,7 @@ python check_exposure.py dataset/T0X_d455f/rgb/frame_00010.png
 python check_camera_trajectory.py dataset/T0X_d455f/scaled_poses.json
 python make_contact_sheet.py dataset/T0X_d455f/rgb --every 2 --cols 8 # overview of all extracted frame
 python check_scale_drift.py dataset/T0X_d455f/sparse/0 dataset/T0X_d455f --window-size 15
+
 ```
 
 ## Bypass dense fusing (for bad pointclouds with L515):
@@ -88,6 +117,34 @@ python dbh_single_frame_method.py dataset/T0X_d455f --tree-id T0X --output-csv r
 
 # filter frame example
 python dbh_single_frame_method.py dataset/T0X_d455f --tree-id T0X --frame-min 0 --frame-max 45 --output-csv results_singleframe_filtered.csv 
+```
+
+## Generating figures
+
+Create ground_truth.csv file:
+
+```
+tree_id,actual_cm
+T01,24.7
+T02,25.08
+```
+
+Merge:
+
+```
+python merge_results.py --ground-truth ground_truth.csv \
+    --result-file results_automated.csv:reconstruction:automated \
+    --result-file results_manual.csv:reconstruction:manual \
+    --result-file results_automated_sparse.csv:reconstruction:automated_sparse \
+    --result-file results_manual_sparse.csv:reconstruction:manual_sparse \
+    --result-file results_singleframe.csv:single_frame_triangles:automated \
+    --out combined_results.csv
+```
+
+Build figures with combined csv:
+
+```
+python make_paper_figures.py combined_results.csv --out-dir figures/
 ```
 
 ## Recording protocol

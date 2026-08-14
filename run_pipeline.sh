@@ -27,14 +27,21 @@
 #   ./run_pipeline.sh captures/T07_d455f.db3 T07 --start-stage 4
 #   sbatch run_pipeline.sh captures/T07_d455f.db3 T07 --no-gpu
 #
+#   OAK-D (capture separately first, then run this starting at Stage 2):
+#     python record_oakd.py --tree-id T07 --output-dir dataset/T07_oakd
+#     ./run_pipeline.sh - T07 --sensor oakd
+#   (the "-" placeholder is required for positional argument parsing but is
+#   unused for OAK-D -- there's no raw capture file to point at, since
+#   record_oakd.py already writes rgb/depth/intrinsics.json directly)
+#
 # By default this runs fully unattended (stages 1-5, automated crop/cluster
 # selection in stage 5). Pass --manual-crop to fall back to the manual
 # CloudCompare crop + 05b for trees where auto-crop struggles (bush/bike/
 # neighboring tree confusion) -- this reintroduces a pause, so don't use it
 # under sbatch unless you're prepared to babysit the job interactively.
 #
-# SENSOR HANDLING: --sensor {d455f,l515} (default d455f) controls the output
-# folder naming AND, for l515, which Python interpreter runs Stage 1
+# SENSOR HANDLING: --sensor {d455f,l515,oakd} (default d455f) controls the
+# output folder naming and, for l515, which Python interpreter runs Stage 1
 # specifically. L515 recordings need pyrealsense2==2.54.2.5684 to read (see
 # session notes -- support was dropped in 2.55+), while everything else in
 # this repo uses the regular/newer environment. Only Stage 1 touches
@@ -131,9 +138,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$SENSOR" in
-d455f | l515) ;;
+d455f | l515 | oakd) ;;
 *)
-  echo "ERROR: --sensor must be 'd455f' or 'l515' (got '${SENSOR}')"
+  echo "ERROR: --sensor must be 'd455f', 'l515', or 'oakd' (got '${SENSOR}')"
   exit 1
   ;;
 esac
@@ -144,6 +151,17 @@ fi
 
 RESULT_ID="${TREE_ID}_${SENSOR}" # used for CSV rows, so multi-sensor results on the
 # same tree don't collide under one ambiguous ID
+
+if [[ "$SENSOR" == "oakd" ]]; then
+  if [[ ! -d "$OUTPUT_DIR" || ! -f "${OUTPUT_DIR}/intrinsics.json" ]]; then
+    echo "ERROR: --sensor oakd expects ${OUTPUT_DIR} to already contain rgb/, depth/, "
+    echo "and intrinsics.json from a prior run of record_oakd.py -- run that first:"
+    echo "    python record_oakd.py --tree-id ${TREE_ID} --output-dir ${OUTPUT_DIR}"
+    echo "There is no Stage 1 for OAK-D (capture and extraction are combined in "
+    echo "record_oakd.py itself); this pipeline starts at Stage 2 for this sensor."
+    exit 1
+  fi
+fi
 
 if [[ "$SENSOR" == "l515" && ! -x "$L515_PYTHON" ]]; then
   echo "ERROR: L515 Python interpreter not found/executable at: ${L515_PYTHON}"
@@ -190,7 +208,11 @@ should_run() {
   [[ "$this_stage_idx" -ge "$start_idx" ]]
 }
 
-if should_run "1"; then
+if [[ "$SENSOR" == "oakd" ]]; then
+  echo ""
+  echo "--- Stage 1: SKIPPED (OAK-D combines capture+extraction in record_oakd.py) ---"
+  echo "Using existing frames in ${OUTPUT_DIR}/rgb, ${OUTPUT_DIR}/depth"
+elif should_run "1"; then
   echo ""
   echo "--- Stage 1: Extract frames (sensor: ${SENSOR}) ---"
   if [[ "$SENSOR" == "l515" ]]; then
@@ -274,6 +296,22 @@ else
   fi
 fi
 
+# Combined variant label from both flags -- this is what actually
+# distinguishes processing paths for merge_results.py, and what determines
+# whether sparse-data parameter loosening is needed (previously this was
+# only wired up for the automated path, missing the manual+sparse
+# combination entirely -- a real bug, not just a labeling gap).
+if [ "$USE_MANUAL_CROP" -eq 1 ] && [ "$USE_SPARSE_CLOUD" -eq 1 ]; then
+  VARIANT="manual_sparse"
+elif [ "$USE_MANUAL_CROP" -eq 1 ]; then
+  VARIANT="manual"
+elif [ "$USE_SPARSE_CLOUD" -eq 1 ]; then
+  VARIANT="automated_sparse"
+else
+  VARIANT="automated"
+fi
+VARIANT_RESULTS_CSV="${RESULTS_CSV%.csv}_${VARIANT}.csv"
+
 if should_run "5"; then
   if [ "$USE_MANUAL_CROP" -eq 1 ]; then
     echo ""
@@ -296,13 +334,26 @@ if should_run "5"; then
     fi
 
     echo ""
-    echo "--- Stage 5b: CSF + RANSAC DBH from manual crop ---"
-    python 05b_dbh_from_manual_crop.py "${MANUAL_CROP}" \
-      --tree-id "${RESULT_ID}" \
-      --output-csv "${RESULTS_CSV}"
+    echo "--- Stage 5b: CSF + RANSAC DBH from manual crop (variant: ${VARIANT}) ---"
+    if [ "$USE_SPARSE_CLOUD" -eq 1 ]; then
+      echo "(also using loosened --slice-halfwidth-m -- the manually-cropped cloud "
+      echo "still comes from the sparse SfM fallback, same sparsity as the "
+      echo "automated+sparse case, so it needs the same loosening)"
+      python 05b_dbh_from_manual_crop.py "${MANUAL_CROP}" \
+        --tree-id "${RESULT_ID}" \
+        --slice-halfwidth-m 0.1 \
+        --output-csv "${VARIANT_RESULTS_CSV}"
+    else
+      python 05b_dbh_from_manual_crop.py "${MANUAL_CROP}" \
+        --tree-id "${RESULT_ID}" \
+        --output-csv "${VARIANT_RESULTS_CSV}"
+    fi
+    echo "(written to ${VARIANT_RESULTS_CSV} -- pass this as a --manual source to "
+    echo "merge_results.py, labeled '${VARIANT}')"
   else
     echo ""
-    echo "--- Stage 5: CSF + RANSAC DBH (automated crop/cluster selection) ---"
+    echo "--- Stage 5: CSF + RANSAC DBH (automated crop/cluster selection, "
+    echo "variant: ${VARIANT}) ---"
     if [ "$USE_SPARSE_CLOUD" -eq 1 ]; then
       echo "(using loosened DBSCAN/slice params -- sparse SfM cloud has far "
       echo "fewer points than dense TSDF fusion)"
@@ -310,12 +361,13 @@ if should_run "5"; then
         --tree-id "${RESULT_ID}" \
         --dbscan-min-points 10 \
         --slice-halfwidth-m 0.1 \
-        --output-csv "${RESULTS_CSV}"
+        --output-csv "${VARIANT_RESULTS_CSV}"
     else
       python 05_csf_ransac_dbh.py "${ALIGNED_CLOUD}" \
         --tree-id "${RESULT_ID}" \
-        --output-csv "${RESULTS_CSV}"
+        --output-csv "${VARIANT_RESULTS_CSV}"
     fi
+    echo "(written to ${VARIANT_RESULTS_CSV})"
   fi
 else
   echo "Skipping stage 5"
@@ -323,6 +375,7 @@ fi
 
 echo ""
 echo "=================================================="
-echo " Done. Result appended to ${RESULTS_CSV} (if stage 5 ran)"
+echo " Done. Variant: ${VARIANT} -> ${VARIANT_RESULTS_CSV} (if stage 5 ran)"
+echo " Use merge_results.py to combine across trees/variants for figures."
 echo " Diagnostics: ${OUTPUT_DIR}/diagnostics_${RESULT_ID}*/"
 echo "=================================================="
