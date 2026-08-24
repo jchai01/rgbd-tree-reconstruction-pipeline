@@ -1,0 +1,3 @@
+# tree:sensor:type:variant:reason (reason is optional, just for your own notes)
+T20:d455f:reconstruction:automated:messy partial trunk, TSDF fusion issue
+T15:l515:single_frame_triangles:automated:same, root flare over-segmented

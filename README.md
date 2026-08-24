@@ -56,12 +56,16 @@ sbatch run_pipeline.sh captures/T07_l515.bag T07 --sensor l515 --conda-env tree-
 
 # writes to results_manual.csv (if that tree needed the fallback)
 ./run_pipeline.sh - T08 --sensor d455f --manual-crop --start-stage 4b
+
+# redo with sparse cloud
+./run_pipeline.sh captures/T04_d455f.db3 T04 --sensor d455f --start-stage 3 --use-sparse-cloud
 ```
 
 #### Stages
 
 ```bash
 # stages
+# when extracting frame from l515, .venv-l515 need to be activated
 python 01_extract_frames.py captures/T0X_d455f.db3 --output-dir dataset/T0X_d455f --interval 0.5
 
 python 02_run_colmap_sfm.py dataset/T0X_d455f
@@ -131,20 +135,24 @@ T02,25.08
 
 Merge:
 
-```
+```bash
 python merge_results.py --ground-truth ground_truth.csv \
     --result-file results_automated.csv:reconstruction:automated \
     --result-file results_manual.csv:reconstruction:manual \
     --result-file results_automated_sparse.csv:reconstruction:automated_sparse \
     --result-file results_manual_sparse.csv:reconstruction:manual_sparse \
     --result-file results_singleframe.csv:single_frame_triangles:automated \
+    --exclude-file exclusions.txt \
     --out combined_results.csv
 ```
 
 Build figures with combined csv:
 
-```
+```bash
 python make_paper_figures.py combined_results.csv --out-dir figures/
+
+# use log scale if scatter plot is too hard to read due to outlier data
+python make_paper_figures.py combined_results.csv --out-dir figures_log/ --log-scale
 ```
 
 ## Recording protocol

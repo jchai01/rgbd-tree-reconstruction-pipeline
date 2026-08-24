@@ -55,7 +55,48 @@ def parse_args():
                         "VARIANT describes the pipeline path (e.g. 'automated', 'manual', "
                         "'automated_sparse', 'manual_sparse', or any other label you used).")
     p.add_argument("--out", default="combined_results.csv")
+    p.add_argument("--exclude", action="append", default=[], dest="excludes",
+                   metavar="TREE_ID:SENSOR:METHOD:VARIANT",
+                   help="Repeatable. Explicitly drop a specific (tree, sensor, method, "
+                        "variant) row from the final merged output -- use this for a "
+                        "known-bad attempt superseded by a fallback (e.g. a messy "
+                        "automated fusion result you replaced with a manual-crop "
+                        "result), so it doesn't double-count the same tree in your "
+                        "accuracy figures. METHOD is required (not just sensor+variant) "
+                        "because single-frame results also default to "
+                        "pipeline_variant='automated' -- without specifying method, an "
+                        "exclusion meant only for 'reconstruction' would also silently "
+                        "drop the unrelated 'single_frame_triangles' result for the "
+                        "same tree. The row stays untouched in the raw source CSV -- "
+                        "this only affects what goes into --out.")
+    p.add_argument("--exclude-file", default=None,
+                   help="Path to a text file with one exclusion per line: "
+                        "TREE_ID:SENSOR:METHOD:VARIANT[:reason]. The optional reason is "
+                        "for your own documentation only (not used for matching) -- "
+                        "easier to maintain than many --exclude flags as your tree "
+                        "count grows. Blank lines and lines starting with # are "
+                        "ignored. Example line:\n"
+                        "  T20:d455f:reconstruction:automated:messy partial trunk from TSDF")
     return p.parse_args()
+
+
+def load_exclude_file(path):
+    excludes = []
+    with open(path) as f:
+        for line_no, line in enumerate(f, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(":")
+            if len(parts) < 4:
+                raise ValueError(f"{path} line {line_no}: expected "
+                                 f"TREE_ID:SENSOR:METHOD:VARIANT[:reason], got '{line}'")
+            tree, sensor, method, variant = parts[0], parts[1], parts[2], parts[3]
+            reason = ":".join(parts[4:]) if len(parts) > 4 else ""
+            excludes.append(f"{tree}:{sensor}:{method}:{variant}")
+            if reason:
+                print(f"  Exclusion: {tree}/{sensor}/{variant} -- {reason}")
+    return excludes
 
 
 def parse_result_file_spec(spec):
@@ -130,12 +171,44 @@ def main():
         print(missing_gt[["base_tree_id", "sensor", "method",
               "pipeline_variant"]].drop_duplicates())
 
+    # Apply explicit exclusions (e.g. a messy automated attempt superseded
+    # by a manual-crop fallback) -- these rows stay in the raw source CSVs
+    # untouched, only removed from what goes into --out.
+    all_excludes = list(args.excludes)
+    if args.exclude_file:
+        print(f"\nLoading exclusions from {args.exclude_file}:")
+        all_excludes += load_exclude_file(args.exclude_file)
+
+    if all_excludes:
+        n_before = len(combined)
+        for spec in all_excludes:
+            ex_parts = spec.split(":")
+            if len(ex_parts) != 4:
+                raise ValueError(f"--exclude expects TREE_ID:SENSOR:METHOD:VARIANT, "
+                                 f"got '{spec}'")
+            ex_tree, ex_sensor, ex_method, ex_variant = ex_parts
+            mask = ~((combined["base_tree_id"] == ex_tree)
+                     & (combined["sensor"] == ex_sensor)
+                     & (combined["method"] == ex_method)
+                     & (combined["pipeline_variant"] == ex_variant))
+            n_removed = (~mask).sum()
+            if n_removed == 0:
+                print(f"WARNING: --exclude '{spec}' matched 0 rows -- check the "
+                      f"tree_id/sensor/method/variant spelling (case-sensitive).")
+            combined = combined[mask]
+        print(
+            f"Applied {len(all_excludes)} exclusion(s): {n_before} -> {len(combined)} rows")
+
     dupe_check = combined.groupby(["base_tree_id", "sensor", "method"])[
         "pipeline_variant"].nunique()
     multi_variant = dupe_check[dupe_check > 1]
     if len(multi_variant) > 0:
-        print(f"\nNOTE: {len(multi_variant)} (tree, sensor, method) combinations appear under "
-              f"more than one pipeline_variant -- both will be kept as separate rows:")
+        print(f"\nNOTE: {len(multi_variant)} (tree, sensor, method) combinations still "
+              f"appear under more than one pipeline_variant after exclusions -- both "
+              f"will be kept as separate rows in the accuracy figures, which double-"
+              f"counts that tree unless this is intentional (e.g. a deliberate "
+              f"sparse-vs-dense comparison, not a failed-attempt situation). If one of "
+              f"these is a superseded failed attempt, add a --exclude for it:")
         print(multi_variant)
 
     combined = combined.rename(columns={"base_tree_id": "tree_id_final"})
